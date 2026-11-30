@@ -1,0 +1,110 @@
+# Analyseur Statistique de Loterie & Générateur de Grilles
+
+Projet d'analyse statistique avancée d'historiques de tirages (Loto, EuroMillions ou jeux personnalisés) et de génération de combinaisons selon plusieurs stratégies mathématiques et probabilistes en Python (POO).
+
+---
+
+## Fonctionnalités
+
+1. **Importation, Parsing & Validation d'Intégrité :**
+   - Détection automatique du séparateur (`;`, `,`, `\t`, `|`) et de l'encodage (`utf-8-sig`, `latin-1`).
+   - Reconnaissance automatique des colonnes officielles de la FDJ (avec ou sans accents : `boule_1` à `boule_5`, `numero_chance`, `etoile_1`/`etoile_2`, etc.) ou mappage manuel via `--main-cols` / `--bonus-cols` / `--date-col`.
+   - Support des formats de date `DD/MM/YYYY`, ISO `YYYY-MM-DD` et entier compact FDJ `YYYYMMDD` avec tri chronologique stable.
+   - Validation stricte de chaque tirage : entiers sans troncature, respect des bornes, absence de doublons sur un même tirage, et rapport d'intégrité (`LoadReport`).
+
+2. **Analyse Statistique Vectorisée (NumPy / Pandas) :**
+   - **Test d'uniformité du $\chi^2$ (corrigé)** : test d'adéquation intégrant la correction exacte de population finie $\frac{N-1}{N-k}$ pour tirage sans remise et calcul exact de la p-value.
+   - **Synthèse de distribution :** somme moyenne/écart-type observés vs théoriques, profils dominants pairs/impairs et bas/hauts.
+   - **Numéros chauds / froids :** fréquences absolues, taux de sortie, fréquence attendue et écart relatif.
+   - **Écart / Retard actuel :** nombre exact de tirages écoulés depuis la dernière sortie et record historique d'absence.
+   - **Paires et Triplets fréquents :** détection combinatoire des associations les plus fréquentes.
+   - **Statistiques dédiées aux numéros bonus / étoiles** (avec gestion gracieuse si absents du CSV).
+
+3. **4 Stratégies de Génération de Grilles (avec déduplication et graine reproductible) :**
+   - **Stratégie 1 — Fréquentielle :** tirage pondéré sans remise proportionnel à la fréquence historique ($p_i \propto \text{freq}_i^{1.5}$).
+   - **Stratégie 2 — Retard / Écart :** tirage pondéré favorisant les numéros en plus longue absence ($p_i \propto (\text{retard}_i + 1)^{1.5}$).
+   - **Stratégie 3 — Équilibrée (Monte-Carlo par rejet) :** score hybride (fréquence normalisée + retard normalisé) filtré sur :
+     - la bande de somme centrale $\mu \pm 1.5\sigma$ (pour Loto 5/49 : $[79, 170]$, concentrant ~86 % des tirages) ;
+     - la parité équilibrée (2 pairs / 3 impairs ou 3 pairs / 2 impairs pour 5 boules) ;
+     - la répartition équilibrée bas / hauts ;
+     - l'élimination des triplets consécutifs (ex. `12-13-14`).
+   - **Stratégie 4 — Aléatoire Cryptographique (CSPRNG) :** tirage équiprobable non biaisé via `secrets.SystemRandom()`.
+
+4. **Avertissement Scientifique & Jeu Responsable :**
+   - Rappel explicite de l'indépendance stochastique des tirages et du **Sophisme du Joueur** (*Gambler's Fallacy*).
+
+---
+
+## Utilisation en Ligne de Commande (CLI)
+
+### 1. Démarrage rapide (données de démonstration)
+Sans argument `-f`, le script utilise (ou génère automatiquement) `sample_<jeu>_history.csv` :
+```bash
+python lottery_analyzer.py
+```
+
+### 2. Analyser un fichier réel FDJ (Loto ou EuroMillions)
+```bash
+# Loto Français
+python lottery_analyzer.py -f mon_historique_loto.csv -g loto --seed 42
+
+# EuroMillions avec export des grilles et des statistiques
+python lottery_analyzer.py -f mon_historique_euromillions.csv -g euromillions -n 5 \
+    --export-csv mes_grilles.csv --export-stats stats_euromillions.csv
+```
+
+### 3. Jeu personnalisé et colonnes manuelles
+```bash
+python lottery_analyzer.py -f mon_jeu.csv -g custom \
+    --main-count 6 --main-min 1 --main-max 45 --bonus-count 0 \
+    --main-cols "B1,B2,B3,B4,B5,B6" --date-col "DateTirage"
+```
+
+### 4. Principales options CLI
+| Option | Description |
+| --- | --- |
+| `-f, --file` | Chemin vers le fichier CSV d'historique (défaut : `sample_<game>_history.csv`). |
+| `-g, --game` | `loto` (défaut), `euromillions`, `mini_loto` ou `custom`. |
+| `-s, --strategy` | `frequent`, `delay`, `balanced`, `crypto` ou `all` (défaut). |
+| `-n, --grids` | Nombre de grilles par stratégie (entier $\ge 1$, défaut : `3`). |
+| `--top` | Taille des classements statistiques affichés (défaut : `5`). |
+| `--seed` | Graine de reproductibilité pour les stratégies pondérées (1, 2, 3). |
+| `--allow-duplicates` | Autorise les doublons au sein d'un lot de grilles générées. |
+| `--generate-sample` | Génère un fichier CSV synthétique réaliste puis quitte (`--sample-draws N`). |
+| `--export-csv` | Exporte les grilles générées au format CSV (`;`, UTF-8 BOM). |
+| `--export-stats` | Exporte le tableau complet des statistiques par numéro en CSV. |
+| `--main-cols` / `--bonus-cols` / `--date-col` | Mappage explicite des noms de colonnes du CSV. |
+| `--no-disclaimer` | Masque l'avertissement mathématique en console. |
+
+---
+
+## Utilisation comme Bibliothèque Python (API POO)
+
+```python
+from lottery_analyzer import PRESET_GAMES, LotteryDataLoader, LotteryAnalyzer, GridGenerator
+
+# 1. Configuration & chargement validé
+config = PRESET_GAMES["loto"]
+loader = LotteryDataLoader(config)
+df = loader.load_csv("sample_loto_history.csv")
+
+# 2. Analyse statistique & test d'uniformité
+analyzer = LotteryAnalyzer(df, config)
+chi2 = analyzer.compute_uniformity_test()
+dist = analyzer.get_distribution_stats()
+hot_numbers = analyzer.get_hot_numbers(top_n=5)
+frequent_pairs = analyzer.find_frequent_tuples(tuple_size=2, top_n=5)
+
+# 3. Génération reproductible de grilles uniques
+generator = GridGenerator(analyzer, seed=42)
+for grid in generator.generate_balanced(count=3):
+    print(grid)
+```
+
+---
+
+## Lancer les Tests Unitaires
+
+```bash
+python -m unittest test_lottery.py -v
+```
