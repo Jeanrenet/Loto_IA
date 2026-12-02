@@ -19,8 +19,13 @@ from lottery_analyzer import (
     GridGenerator,
     LotteryAnalyzer,
     LotteryDataLoader,
+    StrategyBacktester,
     _chi2_survival_function,
+    _parse_french_date,
+    compute_ac_value,
+    compute_anti_popularity_score,
     generate_synthetic_history,
+    parse_akroweb_loto_html,
     run_cli,
 )
 
@@ -172,9 +177,16 @@ class TestDataLoader(unittest.TestCase):
         self.assertFalse(analyzer.has_bonus_data)
         self.assertEqual(analyzer.bonus_stats, {})
 
-        # Les 4 stratégies doivent fonctionner sans KeyError même si bonus absent du CSV
+        # Les 6 stratégies doivent fonctionner sans KeyError même si bonus absent du CSV
         gen = GridGenerator(analyzer, seed=42)
-        for fn in (gen.generate_frequent, gen.generate_delay, gen.generate_balanced, gen.generate_random_crypto):
+        for fn in (
+            gen.generate_frequent,
+            gen.generate_delay,
+            gen.generate_balanced,
+            gen.generate_random_crypto,
+            gen.generate_smart_ensemble,
+            gen.generate_anti_popularity,
+        ):
             grids = fn(count=2)
             self.assertEqual(len(grids), 2)
             for g in grids:
@@ -331,12 +343,97 @@ class TestAnalyzerAndGenerator(unittest.TestCase):
             self.assertTrue(out_stats.is_file())
 
             grids_df = pd.read_csv(out_grids, sep=";")
-            self.assertEqual(len(grids_df), 8)  # 4 stratégies * 2 grilles
+            self.assertEqual(len(grids_df), 12)  # 6 stratégies * 2 grilles
             self.assertIn("bonus_2", grids_df.columns)
             self.assertIn("bas", grids_df.columns)
+            self.assertIn("score_anti_partage", grids_df.columns)
 
             stats_df = pd.read_csv(out_stats, sep=";")
             self.assertEqual(len(stats_df), 50)
+            self.assertIn("Prob_Bayesienne_%", stats_df.columns)
+            self.assertIn("Score_EWMA_%", stats_df.columns)
+
+    def test_advanced_analytics_and_anti_popularity(self):
+        analyzer = LotteryAnalyzer(self.df, self.config)
+
+        # Probabilités Bayésiennes somment à 1 et sont strictement positives même pour freq=0
+        bayes = analyzer.compute_bayesian_probabilities(alpha=1.0)
+        self.assertAlmostEqual(sum(bayes.values()), 1.0, places=8)
+        self.assertGreater(bayes[49], 0.0)
+        self.assertGreater(bayes[7], bayes[49])
+
+        # EWMA dans [0, 1] et reflète la présence récente (7 sorti au dernier tirage)
+        ewma = analyzer.compute_ewma_scores(half_life=5.0)
+        self.assertGreater(ewma[7], ewma[1])
+        self.assertAlmostEqual(ewma[49], 0.0, places=8)
+
+        # Survie géométrique du retard croît avec le retard
+        surv = analyzer.compute_delay_survival_scores()
+        self.assertEqual(surv[7], 0.0)  # retard = 0
+        self.assertGreater(surv[49], surv[1])
+
+        # Matrice PMI symétrique et diagonale nulle
+        pmi, idx = analyzer.compute_pmi_matrix()
+        self.assertEqual(pmi.shape, (49, 49))
+        self.assertEqual(pmi[idx[7], idx[7]], 0.0)
+        self.assertAlmostEqual(pmi[idx[4], idx[5]], pmi[idx[5], idx[4]], places=10)
+
+        top_pmi = analyzer.get_top_pmi_pairs(top_n=3, min_cooccurrences=2)
+        self.assertGreater(len(top_pmi), 0)
+
+        # Anti-Partage : une grille bien répartie avec numéros > 31 bat largement une suite dates
+        good_grid = [4, 17, 29, 38, 46]
+        birthday_arith = [5, 10, 15, 20, 25]
+        consec_low = [1, 2, 3, 4, 5]
+        self.assertGreater(compute_anti_popularity_score(good_grid, self.config), 85.0)
+        self.assertLess(compute_anti_popularity_score(birthday_arith, self.config), 30.0)
+        self.assertLess(compute_anti_popularity_score(consec_low, self.config), 20.0)
+
+    def test_smart_ensemble_anti_popularity_and_backtester(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = Path(tmpdir) / "loto_bt.csv"
+            generate_synthetic_history(csv_path, self.config, num_draws=60)
+            loader = LotteryDataLoader(self.config)
+            df = loader.load_csv(csv_path)
+            analyzer = LotteryAnalyzer(df, self.config)
+
+            # Reproductibilité stricte de Smart Ensemble avec même graine
+            gen1 = GridGenerator(analyzer, seed=77)
+            gen2 = GridGenerator(analyzer, seed=77)
+            s1 = gen1.generate_smart_ensemble(count=3)
+            s2 = gen2.generate_smart_ensemble(count=3)
+            self.assertEqual([g.key for g in s1], [g.key for g in s2])
+            self.assertEqual(len({g.key for g in s1}), 3)
+            for g in s1:
+                self.assertEqual(len(set(g.main_numbers)), 5)
+                self.assertIsNotNone(g.anti_popularity_score)
+                self.assertIsNotNone(g.composite_score)
+
+            # Anti-Partage EV
+            ap = gen1.generate_anti_popularity(count=3, min_anti_score=80.0)
+            self.assertEqual(len(ap), 3)
+            for g in ap:
+                self.assertGreaterEqual(g.anti_popularity_score, 80.0)
+
+            # Backtester walk-forward + CLI --backtest
+            bt = StrategyBacktester(df, self.config, seed=42)
+            results = bt.run(window=10, grids_per_draw=1, strategies=["smart", "anti_pop", "crypto"])
+            self.assertEqual(len(results), 3)
+            for r in results:
+                self.assertEqual(r.draws_tested, 10)
+                self.assertAlmostEqual(r.theoretical_random_hits, 25.0 / 49.0, places=6)
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc_bt = run_cli([
+                    "-f", str(csv_path),
+                    "-g", "loto",
+                    "-s", "smart",
+                    "-n", "2",
+                    "--backtest", "10",
+                    "--seed", "42",
+                    "--no-disclaimer",
+                ])
+            self.assertEqual(rc_bt, 0)
 
     def test_cli_custom_game_and_error_return_code(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -360,6 +457,80 @@ class TestAnalyzerAndGenerator(unittest.TestCase):
 
             self.assertEqual(rc_ok, 0)
             self.assertEqual(rc_err, 1)
+
+    def test_akroweb_html_parser_and_french_dates(self):
+        self.assertEqual(_parse_french_date("28 novembre 2026"), "28/11/2026")
+        self.assertEqual(_parse_french_date("1er février 2025"), "01/02/2025")
+        self.assertEqual(_parse_french_date("15 août 2024"), "15/08/2024")
+        self.assertIsNone(_parse_french_date("Samedi"))
+
+        sample_html = """
+        <table>
+          <tr class="fonce"><td width="30"></td> <!--<td width="70">L</td> <td width="200">0</td>-->
+            <td>Samedi</td><td>28 novembre 2026</td><td></td>
+            <td>15</td><td>24</td><td>32</td><td>41</td><td>49</td><td class="font-blue">3</td></tr>
+          <tr class="blanc"><td width="30"></td>
+            <td>Mercredi</td><td>25 novembre 2026</td><td></td>
+            <td>9</td><td>15</td><td>20</td><td>35</td><td>42</td><td class="font-blue">8</td></tr>
+          <tr class="fonce"><td width="30"></td>
+            <td>Lundi</td><td>23 novembre 2026</td><td></td>
+            <td>2</td><td>10</td><td>24</td><td>30</td><td>45</td><td class="font-blue">1</td></tr>
+          <tr class="blanc"><td width="30"></td>
+            <td>Samedi</td><td>21 novembre 2026</td><td></td>
+            <td>7</td><td>12</td><td>25</td><td>40</td><td>44</td><td class="font-blue">5</td></tr>
+          <tr class="fonce"><td width="30"></td>
+            <td>Mercredi</td><td>18 novembre 2026</td><td></td>
+            <td>3</td><td>11</td><td>19</td><td>27</td><td>38</td><td class="font-blue">9</td></tr>
+        </table>
+        """
+        raw_df = parse_akroweb_loto_html(sample_html)
+        self.assertEqual(len(raw_df), 5)
+        loader = LotteryDataLoader(self.config)
+        clean = loader.normalize_dataframe(raw_df)
+        self.assertEqual(len(clean), 5)
+        # Tri chronologique : 18/11/2026 en premier, 28/11/2026 en dernier
+        self.assertEqual(clean["draw_date"].iloc[0], pd.Timestamp("2026-11-18"))
+        self.assertEqual(clean["draw_date"].iloc[-1], pd.Timestamp("2026-11-28"))
+        self.assertEqual(list(clean.iloc[-1][["num_1", "num_2", "num_3", "num_4", "num_5"]]), [15, 24, 32, 41, 49])
+        self.assertEqual(int(clean.iloc[-1]["bonus_1"]), 3)
+
+    def test_markov_ac_value_and_diverse_bonus_coverage(self):
+        # Complexité arithmétique AC : suite arithmétique -> 0 ; grille complexe -> 6
+        self.assertEqual(compute_ac_value([5, 10, 15, 20, 25]), 0)
+        self.assertEqual(compute_ac_value([1, 2, 3, 4, 5]), 0)
+        self.assertEqual(compute_ac_value([3, 11, 24, 38, 47]), 6)
+
+        analyzer = LotteryAnalyzer(self.df, self.config)
+        markov = analyzer.compute_markov_transition_scores()
+        self.assertEqual(len(markov), 49)
+        self.assertTrue(all(0.0 < v < 1.0 for v in markov.values()))
+        # Les numéros 4, 5, 6 sortent à chaque tirage -> forte probabilité de transition
+        self.assertGreater(markov[4], markov[49])
+
+        last_date, last_main, last_bonus = analyzer.get_last_draw()
+        self.assertEqual(last_date, pd.Timestamp("2026-01-10"))
+        self.assertEqual(last_main, [3, 4, 5, 6, 7])
+        self.assertEqual(last_bonus, [10])
+
+        # Couverture bonus diversifiée : 5 grilles -> 5 numéros Chance distincts
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = Path(tmpdir) / "loto_cov.csv"
+            generate_synthetic_history(csv_path, self.config, num_draws=50)
+            df = LotteryDataLoader(self.config).load_csv(csv_path)
+            az = LotteryAnalyzer(df, self.config)
+            hist_set = az.get_historical_main_set()
+            gen = GridGenerator(az, seed=2026)
+
+            smart_grids = gen.generate_smart_ensemble(count=5)
+            self.assertEqual(len({g.bonus_numbers[0] for g in smart_grids}), 5)
+            for g in smart_grids:
+                self.assertGreaterEqual(g.ac_value, 4)
+                self.assertNotIn(tuple(g.main_numbers), hist_set)
+
+            ap_grids = gen.generate_anti_popularity(count=5)
+            self.assertEqual(len({g.bonus_numbers[0] for g in ap_grids}), 5)
+            for g in ap_grids:
+                self.assertNotIn(tuple(g.main_numbers), hist_set)
 
 
 if __name__ == "__main__":

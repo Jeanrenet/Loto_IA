@@ -15,11 +15,14 @@ import csv
 import itertools
 import logging
 import math
+import re
 import secrets
 import sys
 import unicodedata
+import urllib.request
 from collections import Counter
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -795,6 +798,203 @@ class LotteryAnalyzer:
             low_high_distribution=low_high_dist,
         )
 
+    def compute_bayesian_probabilities(self, alpha: float = 1.0, bonus: bool = False) -> Dict[int, float]:
+        """
+        Estime la probabilité postérieure de chaque numéro via un lissage Bayésien
+        (modèle Dirichlet-Multinomial avec prior uniforme `alpha`), évitant le
+        surapprentissage sur les petits historiques.
+        """
+        if alpha <= 0:
+            raise ValueError("alpha doit être strictement positif.")
+        stats_dict = self._select_stats(bonus)
+        if not stats_dict:
+            return {}
+        total_pseudo = sum(s.frequency + alpha for s in stats_dict.values())
+        return {num: (s.frequency + alpha) / total_pseudo for num, s in stats_dict.items()}
+
+    def compute_ewma_scores(self, half_life: float = 30.0, bonus: bool = False) -> Dict[int, float]:
+        """
+        Calcule la fréquence pondérée exponentiellement (EWMA) donnant plus de poids
+        aux tirages récents (demi-vie `half_life` en nombre de tirages).
+        Retourne un taux de sortie pondéré par tirage dans [0, 1].
+        """
+        if half_life <= 0:
+            raise ValueError("half_life doit être strictement positif.")
+
+        if bonus:
+            if not self.has_bonus_data:
+                return {}
+            cols = self.bonus_cols
+            num_min, num_max = self.config.bonus_min, self.config.bonus_max
+        else:
+            cols = self.main_cols
+            num_min, num_max = self.config.main_min, self.config.main_max
+
+        total = self.total_draws
+        span = num_max - num_min + 1
+        values = self.data[list(cols)].to_numpy(dtype=int)
+
+        ages = np.arange(total - 1, -1, -1, dtype=float)
+        decay_weights = np.exp(-math.log(2.0) * ages / half_life)
+        weight_sum = float(decay_weights.sum())
+
+        presence = np.zeros((total, span), dtype=float)
+        row_idx = np.broadcast_to(np.arange(total)[:, None], values.shape)
+        valid = (values >= num_min) & (values <= num_max)
+        presence[row_idx[valid], values[valid] - num_min] = 1.0
+
+        weighted_counts = decay_weights @ presence
+        return {
+            num_min + offset: float(weighted_counts[offset] / weight_sum)
+            for offset in range(span)
+        }
+
+    def compute_delay_survival_scores(self, bonus: bool = False) -> Dict[int, float]:
+        """
+        Calcule pour chaque numéro le score de survie géométrique 1 - (1 - p)^d
+        (probabilité théorique qu'un numéro soit déjà sorti au moins une fois
+        en `d` tirages sous tirage indépendant de probabilité p = k / N).
+        """
+        stats_dict = self._select_stats(bonus)
+        if not stats_dict:
+            return {}
+        k = self.config.bonus_count if bonus else self.config.main_count
+        pool_size = self.config.bonus_pool_size if bonus else self.config.main_pool_size
+        p = min(max(k / pool_size, 1e-9), 1.0 - 1e-9)
+        return {
+            num: 1.0 - ((1.0 - p) ** s.current_delay)
+            for num, s in stats_dict.items()
+        }
+
+    def compute_pmi_matrix(self, smoothing: float = 0.5) -> Tuple[np.ndarray, Dict[int, int]]:
+        """
+        Calcule la matrice vectorisée d'Information Mutuelle Ponctuelle (PMI) entre
+        paires de numéros principaux :
+            PMI(i, j) = log2( P(i, j) / (P(i) * P(j)) )
+        avec lissage de Laplace pour stabiliser les faibles effectifs.
+        """
+        if smoothing <= 0:
+            raise ValueError("smoothing doit être strictement positif.")
+
+        num_min, num_max = self.config.main_min, self.config.main_max
+        span = num_max - num_min + 1
+        values = self.data[self.main_cols].to_numpy(dtype=int)
+
+        presence = np.zeros((self.total_draws, span), dtype=float)
+        row_idx = np.broadcast_to(np.arange(self.total_draws)[:, None], values.shape)
+        valid = (values >= num_min) & (values <= num_max)
+        presence[row_idx[valid], values[valid] - num_min] = 1.0
+
+        cooc = presence.T @ presence  # (span, span)
+        marginal = presence.sum(axis=0)  # (span,)
+
+        denom_total = self.total_draws + 2.0 * smoothing
+        p_i = (marginal + smoothing) / denom_total
+        p_ij = (cooc + smoothing) / (self.total_draws + smoothing * span)
+
+        expected_indep = np.outer(p_i, p_i)
+        pmi = np.log2(np.maximum(p_ij / np.maximum(expected_indep, 1e-12), 1e-12))
+        np.fill_diagonal(pmi, 0.0)
+
+        index_map = {num_min + idx: idx for idx in range(span)}
+        return pmi, index_map
+
+    def get_top_pmi_pairs(
+        self,
+        top_n: int = 5,
+        min_cooccurrences: int = 2,
+    ) -> List[Tuple[Tuple[int, int], float, int]]:
+        """
+        Retourne les paires présentant la plus forte affinité PMI positive
+        (avec filtre sur le nombre minimal de co-occurrences).
+        """
+        if top_n < 1 or self.config.main_count < 2:
+            return []
+
+        pmi, _ = self.compute_pmi_matrix()
+        num_min, num_max = self.config.main_min, self.config.main_max
+        span = num_max - num_min + 1
+        values = self.data[self.main_cols].to_numpy(dtype=int)
+
+        presence = np.zeros((self.total_draws, span), dtype=int)
+        row_idx = np.broadcast_to(np.arange(self.total_draws)[:, None], values.shape)
+        valid = (values >= num_min) & (values <= num_max)
+        presence[row_idx[valid], values[valid] - num_min] = 1
+        cooc = presence.T @ presence
+
+        results: List[Tuple[Tuple[int, int], float, int]] = []
+        for i in range(span):
+            for j in range(i + 1, span):
+                cnt = int(cooc[i, j])
+                if cnt >= min_cooccurrences:
+                    results.append(((num_min + i, num_min + j), float(pmi[i, j]), cnt))
+
+        results.sort(key=lambda item: (-item[1], -item[2], item[0]))
+        return results[:top_n]
+
+    def compute_pmi_centrality(self) -> Dict[int, float]:
+        """Calcule l'affinité PMI positive moyenne de chaque numéro principal."""
+        pmi, index_map = self.compute_pmi_matrix()
+        pos_pmi = np.maximum(pmi, 0.0)
+        span = pmi.shape[0]
+        denom = max(span - 1, 1)
+        centrality = pos_pmi.sum(axis=1) / denom
+        return {num: float(centrality[idx]) for num, idx in index_map.items()}
+
+    def get_historical_main_set(self) -> set[Tuple[int, ...]]:
+        """Retourne l'ensemble de toutes les combinaisons principales déjà sorties."""
+        sorted_draws = np.sort(self.data[self.main_cols].to_numpy(dtype=int), axis=1)
+        return {tuple(row) for row in sorted_draws.tolist()}
+
+    def get_last_draw(self) -> Tuple[Optional[pd.Timestamp], List[int], List[int]]:
+        """Retourne (date, boules_principales_triées, bonus_triés) du tirage le plus récent."""
+        last_row = self.data.iloc[-1]
+        draw_date: Optional[pd.Timestamp] = None
+        if "draw_date" in self.data.columns and pd.notna(last_row["draw_date"]):
+            draw_date = pd.Timestamp(last_row["draw_date"])
+        main_nums = sorted(int(last_row[c]) for c in self.main_cols)
+        bonus_nums = sorted(int(last_row[c]) for c in self.bonus_cols) if self.bonus_cols else []
+        return draw_date, main_nums, bonus_nums
+
+    def compute_markov_transition_scores(self, smoothing: float = 0.5) -> Dict[int, float]:
+        """
+        Modèle de Markov d'ordre 1 : estime la probabilité conditionnelle
+            P(j au tirage t | i présent au tirage t-1)
+        avec lissage de Laplace, puis calcule le score de transition de chaque numéro
+        conditionnellement au tout dernier tirage observé.
+        """
+        if smoothing <= 0:
+            raise ValueError("smoothing doit être strictement positif.")
+
+        num_min, num_max = self.config.main_min, self.config.main_max
+        span = num_max - num_min + 1
+        if self.total_draws < 2:
+            return {num_min + offset: 1.0 / span for offset in range(span)}
+
+        values = self.data[self.main_cols].to_numpy(dtype=int)
+        presence = np.zeros((self.total_draws, span), dtype=float)
+        row_idx = np.broadcast_to(np.arange(self.total_draws)[:, None], values.shape)
+        valid = (values >= num_min) & (values <= num_max)
+        presence[row_idx[valid], values[valid] - num_min] = 1.0
+
+        # Matrice de transition vectorisée : transitions[i, j] = nb de fois où i en t-1 est suivi de j en t
+        prev_mat = presence[:-1]  # (T-1, span)
+        next_mat = presence[1:]   # (T-1, span)
+        transitions = prev_mat.T @ next_mat  # (span, span)
+        prev_counts = prev_mat.sum(axis=0, keepdims=True).T  # (span, 1)
+
+        # Probabilités conditionnelles lissées P(j | i)
+        cond_probs = (transitions + smoothing) / (prev_counts + smoothing * span)
+
+        # Conditionnement sur le tout dernier tirage observé
+        last_indices = np.flatnonzero(presence[-1] > 0)
+        if last_indices.size == 0:
+            avg_probs = np.full(span, 1.0 / span)
+        else:
+            avg_probs = cond_probs[last_indices].mean(axis=0)
+
+        return {num_min + offset: float(avg_probs[offset]) for offset in range(span)}
+
     def get_summary_dataframe(self, bonus: bool = False) -> pd.DataFrame:
         """Exporte un résumé statistique complet par numéro sous forme de DataFrame pandas."""
         stats_dict = self._select_stats(bonus)
@@ -803,12 +1003,15 @@ class LotteryAnalyzer:
                 columns=[
                     "Numero", "Frequence", "Frequence_Attendue",
                     "Taux_Sortie_%", "Ecart_Relatif_%", "Retard_Actuel", "Retard_Max_Histo",
+                    "Prob_Bayesienne_%", "Score_EWMA_%",
                 ]
             )
 
         k = self.config.bonus_count if bonus else self.config.main_count
         pool_size = self.config.bonus_pool_size if bonus else self.config.main_pool_size
         expected_freq = self.total_draws * (k / pool_size)
+        bayes = self.compute_bayesian_probabilities(bonus=bonus)
+        ewma = self.compute_ewma_scores(bonus=bonus)
 
         rows = [
             {
@@ -820,6 +1023,8 @@ class LotteryAnalyzer:
                 if expected_freq > 0 else 0.0,
                 "Retard_Actuel": s.current_delay,
                 "Retard_Max_Histo": s.max_delay,
+                "Prob_Bayesienne_%": round(bayes.get(s.number, 0.0) * 100.0, 3),
+                "Score_EWMA_%": round(ewma.get(s.number, 0.0) * 100.0, 2),
             }
             for s in sorted(stats_dict.values(), key=lambda x: x.number)
         ]
@@ -827,8 +1032,113 @@ class LotteryAnalyzer:
 
 
 # =====================================================================
-# 4. GÉNÉRATEURS DE COMBINAISONS MULTI-STRATÉGIES (POO)
+# 4. SCORING ANTI-PARTAGE & GÉNÉRATEURS DE COMBINAISONS MULTI-STRATÉGIES
 # =====================================================================
+
+def compute_ac_value(numbers: Sequence[int]) -> int:
+    """
+    Calcule l'indice de Complexité Arithmétique (AC Value) d'une combinaison :
+        AC = nombre de différences positives distinctes |x_j - x_i| (i < j) - (k - 1).
+    Pour k = 5 boules, AC varie de 0 (suite arithmétique parfaite) à 6 (toutes
+    les différences distinctes). Plus de 80 % des tirages réels ont AC >= 4.
+    """
+    nums = sorted(int(n) for n in numbers)
+    k = len(nums)
+    if k < 2:
+        return 0
+    diffs = {nums[j] - nums[i] for i in range(k) for j in range(i + 1, k)}
+    return max(0, len(diffs) - (k - 1))
+
+
+def compute_anti_popularity_score(numbers: Sequence[int], config: GameConfig) -> float:
+    """
+    Évalue un score Anti-Partage dans [0, 100] (plus élevé = combinaison moins
+    susceptible d'être jouée par d'autres joueurs humains, donc jackpot moins partagé).
+
+    Critères pénalisés (biais cognitifs documentés chez les joueurs de loterie) :
+    - Excès de numéros "dates de naissance" (1..31 et surtout 1..12).
+    - Progressions arithmétiques régulières & faible complexité arithmétique (AC Value).
+    - Chaînes de numéros consécutifs.
+    - Excès de multiples de 5 ou de 7.
+    - Concentration excessive dans une même dizaine ou sur une même terminaison.
+    - Dispersion (span = max - min) anormalement faible.
+    """
+    nums = sorted(int(n) for n in numbers)
+    k = len(nums)
+    if k == 0:
+        return 0.0
+
+    score = 100.0
+
+    # 1. Biais des dates de naissance (pertinent si la plage dépasse 31)
+    if config.main_max > 31 and k >= 3:
+        above_31 = sum(1 for n in nums if n > 31)
+        months_1_12 = sum(1 for n in nums if 1 <= n <= 12)
+        if above_31 == 0:
+            score -= 28.0
+        elif above_31 == 1:
+            score -= 10.0
+        elif above_31 >= 3:
+            score += 4.0  # bonus légèrement plafonné à 100
+
+        if months_1_12 >= max(3, math.ceil(k * 0.6)):
+            score -= 12.0
+
+    # 2. Progressions arithmétiques, différences constantes & Complexité AC
+    if k >= 3:
+        diffs = [nums[i + 1] - nums[i] for i in range(k - 1)]
+        unique_diffs = len(set(diffs))
+        if unique_diffs == 1:
+            score -= 40.0  # Suite arithmétique parfaite (ex: 5-10-15-20-25)
+        elif unique_diffs == 2 and k >= 5:
+            score -= 12.0
+
+        if k >= 5:
+            ac = compute_ac_value(nums)
+            if ac <= 2:
+                score -= 14.0
+            elif ac == 3:
+                score -= 5.0
+
+        # Consécutifs
+        consec_pairs = sum(1 for d in diffs if d == 1)
+        if consec_pairs >= 2:
+            score -= 15.0 * (consec_pairs - 1)
+        elif consec_pairs == 1:
+            score -= 4.0
+
+    # 3. Excès de multiples de 5 ou de 7
+    if k >= 4:
+        mult_5 = sum(1 for n in nums if n % 5 == 0)
+        mult_7 = sum(1 for n in nums if n % 7 == 0)
+        if mult_5 >= max(3, k - 1):
+            score -= 16.0
+        if mult_7 >= max(3, k - 1):
+            score -= 14.0
+
+    # 4. Concentration par dizaines et par terminaisons (chiffre des unités)
+    if k >= 4:
+        decade_counts = Counter(n // 10 for n in nums)
+        max_decade = max(decade_counts.values())
+        if max_decade >= 4:
+            score -= 20.0
+        elif max_decade == 3:
+            score -= 8.0
+
+        last_digit_counts = Counter(n % 10 for n in nums)
+        max_last = max(last_digit_counts.values())
+        if max_last >= 3:
+            score -= 12.0 * (max_last - 2)
+
+    # 5. Dispersion (span = max - min)
+    if k >= 3:
+        span = nums[-1] - nums[0]
+        min_healthy_span = int(config.main_pool_size * 0.42)
+        if span < min_healthy_span:
+            score -= min(18.0, (min_healthy_span - span) * 1.2)
+
+    return round(max(0.0, min(100.0, score)), 1)
+
 
 @dataclass(frozen=True)
 class GeneratedGrid:
@@ -842,6 +1152,9 @@ class GeneratedGrid:
     low_count: int = 0
     high_count: int = 0
     constraints_relaxed: bool = False
+    anti_popularity_score: Optional[float] = None
+    composite_score: Optional[float] = None
+    ac_value: Optional[int] = None
 
     @property
     def key(self) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
@@ -853,21 +1166,31 @@ class GeneratedGrid:
         bonus_str = ""
         if self.bonus_numbers:
             bonus_str = " | Bonus: " + ", ".join(f"{b:02d}" for b in sorted(self.bonus_numbers))
+        extras: List[str] = []
+        if self.ac_value is not None:
+            extras.append(f"AC={self.ac_value}")
+        if self.anti_popularity_score is not None:
+            extras.append(f"Anti-Partage={self.anti_popularity_score:4.1f}/100")
+        if self.composite_score is not None:
+            extras.append(f"Score={self.composite_score:4.1f}")
+        extra_str = (", " + ", ".join(extras)) if extras else ""
         relaxed_tag = " [contraintes relâchées]" if self.constraints_relaxed else ""
         return (
             f"[{self.strategy:<16}] {main_str}{bonus_str} "
             f"(Somme={self.total_sum:3d}, P/I={self.even_count}/{self.odd_count}, "
-            f"B/H={self.low_count}/{self.high_count}){relaxed_tag}"
+            f"B/H={self.low_count}/{self.high_count}{extra_str}){relaxed_tag}"
         )
 
 
 class GridGenerator:
     """
-    Moteur de génération de grilles selon 4 approches distinctes :
+    Moteur de génération de grilles selon 6 approches distinctes :
     1. Fréquentielle (pondération proportionnelle aux sorties historiques)
     2. Retard / Écart (pondération proportionnelle au temps d'absence)
     3. Équilibrée (Monte-Carlo : score hybride + contraintes de parité, bas/haut & somme)
     4. Aléatoire Cryptographique (secrets / CSPRNG)
+    5. Élite Ensemble (Bayésien + EWMA + Survie Retard + PMI + Filtres avancés + Couverture MMR)
+    6. Anti-Partage EV (CSPRNG équiprobable filtré pour maximiser l'espérance de gain net)
     """
 
     def __init__(self, analyzer: LotteryAnalyzer, seed: Optional[int] = None):
@@ -900,6 +1223,9 @@ class GridGenerator:
         main_nums: Sequence[int],
         bonus_nums: Sequence[int],
         constraints_relaxed: bool = False,
+        anti_popularity_score: Optional[float] = None,
+        composite_score: Optional[float] = None,
+        ac_value: Optional[int] = None,
     ) -> GeneratedGrid:
         sorted_main = sorted(int(n) for n in main_nums)
         sorted_bonus = sorted(int(b) for b in bonus_nums)
@@ -916,6 +1242,9 @@ class GridGenerator:
             low_count=lows,
             high_count=k - lows,
             constraints_relaxed=constraints_relaxed,
+            anti_popularity_score=anti_popularity_score,
+            composite_score=composite_score,
+            ac_value=ac_value,
         )
 
     def _get_bonus_population_and_weights(
@@ -1157,6 +1486,552 @@ class GridGenerator:
 
         return self._generate_with_optional_dedup(count, _draw, unique=unique)
 
+    # -------------------------------------------------------------
+    # Helpers pour stratégies avancées (Normalisation, Structure, Couverture MMR)
+    # -------------------------------------------------------------
+    @staticmethod
+    def _min_max_normalize(mapping: Dict[int, float]) -> Dict[int, float]:
+        """Normalise un dictionnaire de scores dans [0.0, 1.0]."""
+        if not mapping:
+            return {}
+        vals = list(mapping.values())
+        v_min, v_max = min(vals), max(vals)
+        if math.isclose(v_min, v_max):
+            return {k: 0.5 for k in mapping}
+        span = v_max - v_min
+        return {k: (v - v_min) / span for k, v in mapping.items()}
+
+    def _passes_advanced_structure(
+        self,
+        candidate: Sequence[int],
+        min_sum: int,
+        max_sum: int,
+        target_split: set[int],
+    ) -> bool:
+        """
+        Vérifie les contraintes structurelles avancées sur une grille triée :
+        - Somme dans la bande centrale [min_sum, max_sum]
+        - Parité équilibrée & Bas/Hauts équilibrés
+        - Absence de triplet consécutif
+        - Répartition par dizaines (>= 3 dizaines si k >= 5 et plage >= 30)
+        - Pas plus de 2 numéros de même terminaison (chiffre des unités) si k >= 4
+        - Dispersion (span = max - min) minimale réaliste
+        - Complexité arithmétique AC >= 4 (pour k >= 5 et plage >= 30)
+        """
+        k = len(candidate)
+        c_sum = sum(candidate)
+        if not (min_sum <= c_sum <= max_sum):
+            return False
+
+        if k >= 2:
+            c_even = sum(1 for x in candidate if x % 2 == 0)
+            if c_even not in target_split:
+                return False
+            c_low = sum(1 for x in candidate if x <= self.config.low_threshold)
+            if c_low not in target_split:
+                return False
+
+        if k >= 3:
+            if any(
+                candidate[i] + 1 == candidate[i + 1] and candidate[i + 1] + 1 == candidate[i + 2]
+                for i in range(k - 2)
+            ):
+                return False
+            min_span = max(k, int(self.config.main_pool_size * 0.42))
+            if (candidate[-1] - candidate[0]) < min_span:
+                return False
+
+        if k >= 4:
+            last_digits = Counter(x % 10 for x in candidate)
+            if max(last_digits.values()) > 2:
+                return False
+
+        if k >= 5 and self.config.main_pool_size >= 30:
+            decades = {x // 10 for x in candidate}
+            if len(decades) < 3:
+                return False
+            if compute_ac_value(candidate) < 4:
+                return False
+
+        return True
+
+    def _sample_diverse_bonuses(
+        self,
+        count: int,
+        bonus_pop: Sequence[int],
+        bonus_weights: Optional[Sequence[float]] = None,
+        use_crypto: bool = False,
+    ) -> List[List[int]]:
+        """
+        Tire `count` lots de numéros bonus en évitant les répétitions entre grilles
+        tant que le pool de numéros bonus disponibles le permet (couverture Chance/Étoiles).
+        """
+        b_k = self.config.bonus_count
+        if b_k == 0 or not bonus_pop or count <= 0:
+            return [[] for _ in range(count)]
+
+        results: List[List[int]] = []
+        used_pool: set[int] = set()
+
+        for _ in range(count):
+            available_idx = [i for i, b in enumerate(bonus_pop) if b not in used_pool]
+            if len(available_idx) < b_k:
+                used_pool.clear()
+                available_idx = list(range(len(bonus_pop)))
+
+            avail_pop = [bonus_pop[i] for i in available_idx]
+            if use_crypto or bonus_weights is None:
+                chosen = sorted(self.crypto_rand.sample(avail_pop, b_k))
+            else:
+                avail_w = [bonus_weights[i] for i in available_idx]
+                chosen = self._sample_weighted_without_replacement(avail_pop, avail_w, b_k)
+
+            used_pool.update(chosen)
+            results.append(chosen)
+
+        return results
+
+    @staticmethod
+    def _select_diverse_candidates(
+        candidates: List[Tuple[List[int], float, float]],
+        count: int,
+        diversity_weight: float = 0.35,
+    ) -> List[Tuple[List[int], float, float]]:
+        """
+        Sélection gloutonne par Maximal Marginal Relevance (MMR / Max-Min Hamming) :
+        maximise simultanément le score composite de chaque grille et sa distance
+        combinatoire (couverture de nouveaux numéros) par rapport aux grilles déjà choisies.
+        """
+        if not candidates or count <= 0:
+            return []
+
+        remaining = list(candidates)
+        # Normalisation des scores dans [0, 1] pour équilibrer avec la distance [0, 1]
+        scores = [c[1] for c in remaining]
+        s_min, s_max = min(scores), max(scores)
+        s_span = (s_max - s_min) if not math.isclose(s_min, s_max) else 1.0
+
+        selected: List[Tuple[List[int], float, float]] = []
+        selected_sets: List[set[int]] = []
+
+        # 1re grille : la meilleure selon le score composite
+        best_idx = max(range(len(remaining)), key=lambda i: remaining[i][1])
+        first = remaining.pop(best_idx)
+        selected.append(first)
+        selected_sets.append(set(first[0]))
+
+        while len(selected) < count and remaining:
+            best_mmr = -float("inf")
+            best_pos = 0
+            for idx, (nums, comp_score, _anti) in enumerate(remaining):
+                norm_score = (comp_score - s_min) / s_span
+                num_set = set(nums)
+                k = max(len(num_set), 1)
+                # Distance minimale normalisée (proportion de numéros non partagés)
+                min_dist = min(1.0 - (len(num_set & s) / k) for s in selected_sets)
+                mmr = (1.0 - diversity_weight) * norm_score + diversity_weight * min_dist
+                if mmr > best_mmr:
+                    best_mmr = mmr
+                    best_pos = idx
+
+            chosen = remaining.pop(best_pos)
+            selected.append(chosen)
+            selected_sets.append(set(chosen[0]))
+
+        return selected
+
+    # -------------------------------------------------------------
+    # Stratégie 5 : Élite Ensemble (5 Signaux + AC + 1-opt + Couverture MMR)
+    # -------------------------------------------------------------
+    def generate_smart_ensemble(
+        self,
+        count: int = 1,
+        bayesian_weight: float = 0.25,
+        ewma_weight: float = 0.22,
+        delay_weight: float = 0.23,
+        pmi_weight: float = 0.15,
+        markov_weight: float = 0.15,
+        anti_popularity_weight: float = 0.30,
+        diversity_weight: float = 0.35,
+        half_life: float = 30.0,
+        sum_std_factor: float = 1.5,
+        avoid_historical: bool = True,
+        local_search_refine: bool = True,
+        unique: bool = True,
+        pool_size: Optional[int] = None,
+    ) -> List[GeneratedGrid]:
+        """
+        Stratégie avancée Multi-Critères (Ensemble 5-Signaux + Recherche Locale + MMR) :
+        1. Combine 5 signaux normalisés par numéro : probabilité Bayésienne (Dirichlet),
+           momentum EWMA récent, survie géométrique du retard, centralité PMI et
+           transitions de Markov d'ordre 1 conditionnées sur le dernier tirage réel.
+        2. Filtre un large pool de grilles candidates sur des contraintes structurelles
+           avancées (somme, parité, bas/hauts, dizaines, terminaisons, span, AC >= 4,
+           consécutifs, et combinaison jamais sortie dans l'historique).
+        3. Évalue chaque grille sur : qualité individuelle + cohésion PMI interne +
+           score Anti-Partage (Expected Value).
+        4. Sélectionne le lot final par couverture combinatoire MMR (Max-Min Hamming),
+           puis raffine chaque grille par recherche locale 1-opt sans dégrader la couverture,
+           et attribue des numéros bonus diversifiés sans répétition entre grilles.
+        """
+        if count < 0:
+            raise ValueError(f"count ({count}) doit être >= 0.")
+        if count == 0:
+            return []
+        if not (0.0 <= diversity_weight <= 1.0):
+            raise ValueError("diversity_weight doit être dans [0, 1].")
+
+        main_pop = list(self.config.main_range)
+        k = self.config.main_count
+
+        bayes_n = self._min_max_normalize(self.analyzer.compute_bayesian_probabilities(bonus=False))
+        ewma_n = self._min_max_normalize(self.analyzer.compute_ewma_scores(half_life=half_life, bonus=False))
+        delay_n = self._min_max_normalize(self.analyzer.compute_delay_survival_scores(bonus=False))
+        pmi_c_n = self._min_max_normalize(self.analyzer.compute_pmi_centrality())
+        markov_n = self._min_max_normalize(self.analyzer.compute_markov_transition_scores())
+
+        total_w = max(bayesian_weight + ewma_weight + delay_weight + pmi_weight + markov_weight, 1e-9)
+        num_scores: Dict[int, float] = {}
+        for n in main_pop:
+            s = (
+                bayesian_weight * bayes_n[n]
+                + ewma_weight * ewma_n[n]
+                + delay_weight * delay_n[n]
+                + pmi_weight * pmi_c_n[n]
+                + markov_weight * markov_n[n]
+            ) / total_w
+            num_scores[n] = s
+
+        # Poids de tirage légèrement lissés pour explorer un pool riche
+        sample_weights = [0.25 + num_scores[n] for n in main_pop]
+
+        # Poids bonus hybrides (Bayésien + EWMA + Survie Retard)
+        if self.analyzer.has_bonus_data:
+            b_bayes = self._min_max_normalize(self.analyzer.compute_bayesian_probabilities(bonus=True))
+            b_ewma = self._min_max_normalize(self.analyzer.compute_ewma_scores(half_life=half_life, bonus=True))
+            b_delay = self._min_max_normalize(self.analyzer.compute_delay_survival_scores(bonus=True))
+            bonus_pop = list(self.config.bonus_range)
+            bonus_weights = [0.25 + 0.4 * b_bayes[b] + 0.3 * b_ewma[b] + 0.3 * b_delay[b] for b in bonus_pop]
+        else:
+            bonus_pop, bonus_weights = self._get_bonus_population_and_weights(lambda _s: 1.0)
+
+        historical_set = self.analyzer.get_historical_main_set() if avoid_historical else set()
+        pmi_matrix, pmi_idx = self.analyzer.compute_pmi_matrix()
+        mu = self.config.theoretical_expected_sum
+        sigma = self.config.theoretical_std_sum
+        min_sum = math.floor(mu - sum_std_factor * sigma)
+        max_sum = math.ceil(mu + sum_std_factor * sigma)
+        target_split = {k // 2, math.ceil(k / 2)}
+
+        target_pool = pool_size if pool_size is not None else max(450, count * 130)
+        max_trials = target_pool * 14
+
+        candidates: List[Tuple[List[int], float, float]] = []
+        seen_main: set[Tuple[int, ...]] = set()
+
+        def _score_candidate(nums: List[int]) -> Tuple[float, float]:
+            ind_score = sum(num_scores[n] for n in nums) / k  # dans [0, 1]
+            if k >= 2:
+                pair_pmis = [
+                    float(pmi_matrix[pmi_idx[a], pmi_idx[b]])
+                    for a, b in itertools.combinations(nums, 2)
+                ]
+                mean_pmi = sum(pair_pmis) / len(pair_pmis)
+                pmi_cohesion = 1.0 / (1.0 + math.exp(-mean_pmi))
+            else:
+                pmi_cohesion = 0.5
+
+            anti_pop = compute_anti_popularity_score(nums, self.config)
+            anti_norm = anti_pop / 100.0
+            stat_part = 0.72 * ind_score + 0.28 * pmi_cohesion
+            composite = 100.0 * (
+                (1.0 - anti_popularity_weight) * stat_part
+                + anti_popularity_weight * anti_norm
+            )
+            return round(composite, 1), anti_pop
+
+        for _ in range(max_trials):
+            if len(candidates) >= target_pool:
+                break
+            cand = self._sample_weighted_without_replacement(main_pop, sample_weights, k)
+            key = tuple(cand)
+            if (unique and key in seen_main) or (key in historical_set):
+                continue
+            if not self._passes_advanced_structure(cand, min_sum, max_sum, target_split):
+                continue
+            seen_main.add(key)
+            comp, anti = _score_candidate(cand)
+            candidates.append((cand, comp, anti))
+
+        relaxed = False
+        if len(candidates) < count:
+            relaxed = True
+            for _ in range(max(count * 20, 100)):
+                if len(candidates) >= count:
+                    break
+                cand = self._sample_weighted_without_replacement(main_pop, sample_weights, k)
+                key = tuple(cand)
+                if unique and key in seen_main:
+                    continue
+                seen_main.add(key)
+                comp, anti = _score_candidate(cand)
+                candidates.append((cand, comp, anti))
+
+        chosen = self._select_diverse_candidates(candidates, count, diversity_weight=diversity_weight)
+
+        # Raffinage par recherche locale 1-opt (améliore le score sans réduire la couverture globale)
+        if local_search_refine and not relaxed and chosen:
+            used_globally: set[int] = {n for nums, _, _ in chosen for n in nums}
+            refined: List[Tuple[List[int], float, float]] = []
+            seen_refined: set[Tuple[int, ...]] = set()
+            # Candidats de remplacement triés par score décroissant (top 18 pour rapidité)
+            top_replacements = sorted(main_pop, key=lambda x: -num_scores[x])[:min(18, len(main_pop))]
+
+            for nums, comp, anti in chosen:
+                best_nums, best_comp, best_anti = list(nums), comp, anti
+                for pos in range(k):
+                    old_val = best_nums[pos]
+                    for repl in top_replacements:
+                        if repl in best_nums or repl in used_globally:
+                            continue
+                        trial = sorted(best_nums[:pos] + [repl] + best_nums[pos + 1:])
+                        t_key = tuple(trial)
+                        if t_key in historical_set or t_key in seen_refined:
+                            continue
+                        if not self._passes_advanced_structure(trial, min_sum, max_sum, target_split):
+                            continue
+                        t_comp, t_anti = _score_candidate(trial)
+                        if t_comp > best_comp + 0.05:
+                            used_globally.discard(old_val)
+                            used_globally.add(repl)
+                            best_nums, best_comp, best_anti = trial, t_comp, t_anti
+                            old_val = repl
+                seen_refined.add(tuple(best_nums))
+                refined.append((best_nums, best_comp, best_anti))
+            chosen = refined
+
+        diverse_bonuses = self._sample_diverse_bonuses(
+            len(chosen), bonus_pop, bonus_weights, use_crypto=False
+        )
+
+        grids: List[GeneratedGrid] = []
+        for (nums, comp, anti), b_nums in zip(chosen, diverse_bonuses):
+            grids.append(
+                self._build_grid(
+                    "Élite Ensemble",
+                    nums,
+                    b_nums,
+                    constraints_relaxed=relaxed,
+                    anti_popularity_score=anti,
+                    composite_score=comp,
+                    ac_value=compute_ac_value(nums),
+                )
+            )
+        return grids
+
+    # -------------------------------------------------------------
+    # Stratégie 6 : Anti-Partage EV (CSPRNG Équiprobable + Anti-Popularité)
+    # -------------------------------------------------------------
+    def generate_anti_popularity(
+        self,
+        count: int = 1,
+        min_anti_score: float = 80.0,
+        diversity_weight: float = 0.40,
+        avoid_historical: bool = True,
+        unique: bool = True,
+        pool_size: Optional[int] = None,
+    ) -> List[GeneratedGrid]:
+        """
+        Stratégie mathématiquement la plus défendable pour l'espérance de gain net :
+        - Tirage purement équiprobable CSPRNG (préserve strictement l'absence de biais).
+        - Sélectionne des grilles à très haut score Anti-Partage (évite les dates 1-31,
+          les suites arithmétiques, faible AC, motifs humains, combinaisons déjà sorties)
+          afin de réduire le risque de partager le jackpot avec d'autres gagnants.
+        - Optimise la couverture entre grilles via sélection diversifiée MMR et bonus distincts.
+        """
+        if count < 0:
+            raise ValueError(f"count ({count}) doit être >= 0.")
+        if count == 0:
+            return []
+
+        main_pop = list(self.config.main_range)
+        bonus_pop = list(self.config.bonus_range) if self.config.bonus_count > 0 else []
+        k = self.config.main_count
+        historical_set = self.analyzer.get_historical_main_set() if avoid_historical else set()
+
+        target_pool = pool_size if pool_size is not None else max(300, count * 100)
+        max_trials = target_pool * 8
+
+        candidates: List[Tuple[List[int], float, float]] = []
+        seen_main: set[Tuple[int, ...]] = set()
+
+        for _ in range(max_trials):
+            if len(candidates) >= target_pool:
+                break
+            cand = sorted(self.crypto_rand.sample(main_pop, k))
+            key = tuple(cand)
+            if (unique and key in seen_main) or (key in historical_set):
+                continue
+            anti = compute_anti_popularity_score(cand, self.config)
+            if anti < min_anti_score:
+                continue
+            seen_main.add(key)
+            candidates.append((cand, anti, anti))
+
+        relaxed = False
+        if len(candidates) < count:
+            relaxed = True
+            for _ in range(max(count * 25, 100)):
+                if len(candidates) >= count:
+                    break
+                cand = sorted(self.crypto_rand.sample(main_pop, k))
+                key = tuple(cand)
+                if unique and key in seen_main:
+                    continue
+                seen_main.add(key)
+                anti = compute_anti_popularity_score(cand, self.config)
+                candidates.append((cand, anti, anti))
+
+        chosen = self._select_diverse_candidates(candidates, count, diversity_weight=diversity_weight)
+        diverse_bonuses = self._sample_diverse_bonuses(
+            len(chosen), bonus_pop, bonus_weights=None, use_crypto=True
+        )
+
+        grids: List[GeneratedGrid] = []
+        for (nums, _comp, anti), b_nums in zip(chosen, diverse_bonuses):
+            grids.append(
+                self._build_grid(
+                    "Anti-Partage EV",
+                    nums,
+                    b_nums,
+                    constraints_relaxed=relaxed,
+                    anti_popularity_score=anti,
+                    ac_value=compute_ac_value(nums),
+                )
+            )
+        return grids
+
+
+# =====================================================================
+# 4b. BACKTESTING WALK-FORWARD (VALIDATION HISTORIQUE SANS FUITE)
+# =====================================================================
+
+@dataclass(frozen=True)
+class BacktestResult:
+    """Résultat agrégé du backtesting walk-forward pour une stratégie."""
+    strategy: str
+    draws_tested: int
+    grids_per_draw: int
+    mean_main_hits: float
+    theoretical_random_hits: float
+    hit_2plus_rate: float
+    max_main_hits: int
+    bonus_hit_rate: Optional[float] = None
+
+
+class StrategyBacktester:
+    """
+    Évalue objectivement les stratégies par validation Walk-Forward (fenêtre glissante
+    stricte sans fuite de données du futur : à l'instant t, le modèle ne voit que 0..t-1).
+    """
+
+    def __init__(self, data: pd.DataFrame, config: GameConfig, seed: Optional[int] = 42):
+        self.data = data.reset_index(drop=True)
+        self.config = config
+        self.seed = seed
+        self.main_cols = [f"num_{i}" for i in range(1, config.main_count + 1)]
+        expected_bonus = [f"bonus_{i}" for i in range(1, config.bonus_count + 1)]
+        self.bonus_cols = expected_bonus if (expected_bonus and all(c in self.data.columns for c in expected_bonus)) else []
+
+    def run(
+        self,
+        window: int = 30,
+        grids_per_draw: int = 1,
+        strategies: Optional[Sequence[str]] = None,
+    ) -> List[BacktestResult]:
+        """Exécute le backtest sur les `window` derniers tirages disponibles."""
+        if window < 1:
+            raise ValueError("window doit être >= 1.")
+        if grids_per_draw < 1:
+            raise ValueError("grids_per_draw doit être >= 1.")
+
+        total = len(self.data)
+        min_train = max(10, min(30, total // 2))
+        if total <= min_train:
+            raise ValueError(
+                f"Historique insuffisant pour le backtesting ({total} tirages ; minimum requis > {min_train})."
+            )
+
+        effective_window = min(window, total - min_train)
+        start_idx = total - effective_window
+
+        selected = list(strategies) if strategies else [
+            "frequent", "delay", "balanced", "smart", "anti_pop", "crypto"
+        ]
+        labels = {
+            "frequent": "Fréquentielle",
+            "delay": "Écart/Retard",
+            "balanced": "Équilibrée MC",
+            "smart": "Élite Ensemble",
+            "anti_pop": "Anti-Partage EV",
+            "crypto": "Aléatoire CSPRNG",
+        }
+
+        hits_by_strat: Dict[str, List[int]] = {s: [] for s in selected}
+        bonus_hits_by_strat: Dict[str, List[int]] = {s: [] for s in selected}
+
+        for step, t in enumerate(range(start_idx, total)):
+            train_df = self.data.iloc[:t]
+            actual_main = set(int(self.data.iloc[t][c]) for c in self.main_cols)
+            actual_bonus = set(int(self.data.iloc[t][c]) for c in self.bonus_cols) if self.bonus_cols else set()
+
+            step_analyzer = LotteryAnalyzer(train_df, self.config)
+            step_seed = (self.seed + step) if self.seed is not None else None
+            step_gen = GridGenerator(step_analyzer, seed=step_seed)
+
+            for s in selected:
+                if s == "frequent":
+                    grids = step_gen.generate_frequent(count=grids_per_draw)
+                elif s == "delay":
+                    grids = step_gen.generate_delay(count=grids_per_draw)
+                elif s == "balanced":
+                    grids = step_gen.generate_balanced(count=grids_per_draw, max_attempts=2000)
+                elif s == "smart":
+                    grids = step_gen.generate_smart_ensemble(count=grids_per_draw, pool_size=max(80, grids_per_draw * 40))
+                elif s == "anti_pop":
+                    grids = step_gen.generate_anti_popularity(count=grids_per_draw, pool_size=max(60, grids_per_draw * 30))
+                elif s == "crypto":
+                    grids = step_gen.generate_random_crypto(count=grids_per_draw)
+                else:
+                    raise ValueError(f"Stratégie inconnue pour le backtest : '{s}'.")
+
+                for g in grids:
+                    hits_by_strat[s].append(len(set(g.main_numbers) & actual_main))
+                    if self.bonus_cols:
+                        bonus_hits_by_strat[s].append(len(set(g.bonus_numbers) & actual_bonus))
+
+        theoretical = (self.config.main_count ** 2) / self.config.main_pool_size
+        results: List[BacktestResult] = []
+        for s in selected:
+            h_list = hits_by_strat[s]
+            n_eval = max(len(h_list), 1)
+            b_rate: Optional[float] = None
+            if self.bonus_cols and bonus_hits_by_strat[s]:
+                b_rate = (sum(1 for b in bonus_hits_by_strat[s] if b > 0) / len(bonus_hits_by_strat[s])) * 100.0
+            results.append(
+                BacktestResult(
+                    strategy=labels.get(s, s),
+                    draws_tested=effective_window,
+                    grids_per_draw=grids_per_draw,
+                    mean_main_hits=sum(h_list) / n_eval,
+                    theoretical_random_hits=theoretical,
+                    hit_2plus_rate=(sum(1 for h in h_list if h >= 2) / n_eval) * 100.0,
+                    max_main_hits=max(h_list) if h_list else 0,
+                    bonus_hit_rate=b_rate,
+                )
+            )
+        return results
+
 
 # =====================================================================
 # 5. UTILITAIRE DE GÉNÉRATION D'UN CSV FACTICE DE DÉMONSTRATION
@@ -1192,6 +2067,156 @@ def generate_synthetic_history(filepath: str | Path, config: GameConfig, num_dra
 
 
 # =====================================================================
+# 5b. RÉCUPÉRATION EN LIGNE DE L'HISTORIQUE LOTO (AKROWEB)
+# =====================================================================
+
+AKROWEB_LOTO_URL = "http://loto.akroweb.fr/loto-historique-tirages/"
+
+_FRENCH_MONTHS: Dict[str, int] = {
+    "janvier": 1,
+    "fevrier": 2,
+    "mars": 3,
+    "avril": 4,
+    "mai": 5,
+    "juin": 6,
+    "juillet": 7,
+    "aout": 8,
+    "septembre": 9,
+    "octobre": 10,
+    "novembre": 11,
+    "decembre": 12,
+}
+
+_FRENCH_DATE_RE = re.compile(r"^(\d{1,2})(?:er)?\s+([a-zA-Zéèêëàâîïôöùûüç]+)\s+(\d{4})$")
+
+
+def _parse_french_date(raw: str) -> Optional[str]:
+    """Convertit une date française ('28 novembre 2026', '1er janvier 2025') en 'DD/MM/YYYY'."""
+    cleaned = re.sub(r"\s+", " ", raw.strip())
+    m = _FRENCH_DATE_RE.match(cleaned)
+    if not m:
+        return None
+    day = int(m.group(1))
+    month_key = _strip_accents_lower(m.group(2))
+    year = int(m.group(3))
+    month = _FRENCH_MONTHS.get(month_key)
+    if month is None or not (1 <= day <= 31):
+        return None
+    return f"{day:02d}/{month:02d}/{year:04d}"
+
+
+class _AkrowebTableParser(HTMLParser):
+    """Parseur HTML léger (stdlib) extrayant les lignes <tr>/<td> de la table Akroweb."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._in_tr = False
+        self._in_td = False
+        self._current_row: List[str] = []
+        self._current_cell: List[str] = []
+        self.rows: List[List[str]] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if t == "tr":
+            self._in_tr = True
+            self._current_row = []
+        elif t in ("td", "th") and self._in_tr:
+            self._in_td = True
+            self._current_cell = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("td", "th") and self._in_td:
+            self._in_td = False
+            self._current_row.append("".join(self._current_cell).strip())
+        elif t == "tr" and self._in_tr:
+            self._in_tr = False
+            if self._current_row:
+                self.rows.append(self._current_row)
+
+    def handle_data(self, data: str) -> None:
+        if self._in_td:
+            self._current_cell.append(data)
+
+
+def parse_akroweb_loto_html(html: str) -> pd.DataFrame:
+    """
+    Extrait les tirages officiels du Loto depuis le HTML de la page Akroweb
+    (`http://loto.akroweb.fr/loto-historique-tirages/`) au format FDJ standard :
+    `date_de_tirage`, `boule_1`..`boule_5`, `numero_chance`.
+    """
+    parser = _AkrowebTableParser()
+    parser.feed(html)
+
+    records: List[Dict[str, object]] = []
+    for cells in parser.rows:
+        date_str: Optional[str] = None
+        nums: List[int] = []
+        for cell in cells:
+            text = cell.strip()
+            if not text:
+                continue
+            if date_str is None:
+                parsed_date = _parse_french_date(text)
+                if parsed_date is not None:
+                    date_str = parsed_date
+                    continue
+            if text.isdigit():
+                nums.append(int(text))
+
+        if date_str is not None and len(nums) >= 6:
+            main_balls = nums[:5]
+            chance_ball = nums[5]
+            records.append({
+                "date_de_tirage": date_str,
+                "boule_1": main_balls[0],
+                "boule_2": main_balls[1],
+                "boule_3": main_balls[2],
+                "boule_4": main_balls[3],
+                "boule_5": main_balls[4],
+                "numero_chance": chance_ball,
+            })
+
+    if not records:
+        raise ValueError(
+            "Aucun tirage Loto valide n'a pu être extrait du HTML Akroweb "
+            "(la structure de la page a peut-être changé)."
+        )
+
+    return pd.DataFrame(records)
+
+
+def fetch_akroweb_loto_history(
+    url: str = AKROWEB_LOTO_URL,
+    save_csv: Optional[str | Path] = None,
+    timeout: int = 20,
+) -> pd.DataFrame:
+    """
+    Télécharge l'historique réel des tirages du Loto depuis Akroweb, le parse
+    et le valide via `LotteryDataLoader`. Sauvegarde optionnellement en CSV.
+    """
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "LotoAnalyzer/2.0 (+https://github.com/Jeanrenet/Loto_IA)"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw_bytes = resp.read()
+        charset = resp.headers.get_content_charset() or "utf-8"
+
+    html = raw_bytes.decode(charset, errors="replace")
+    raw_df = parse_akroweb_loto_html(html)
+
+    if save_csv is not None:
+        target = Path(save_csv)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        raw_df.to_csv(target, sep=";", index=False, encoding="utf-8-sig")
+
+    loader = LotteryDataLoader(PRESET_GAMES["loto"])
+    return loader.normalize_dataframe(raw_df)
+
+
+# =====================================================================
 # 6. INTERFACE LIGNE DE COMMANDE (CLI) & AFFICHAGE
 # =====================================================================
 
@@ -1200,6 +2225,11 @@ def display_dashboard(analyzer: LotteryAnalyzer, top_k: int = 5) -> None:
     cfg = analyzer.config
     print("\n" + "=" * 84)
     print(f" TABLEAU DE BORD STATISTIQUE : {cfg.name.upper()} ({_pluralize(analyzer.total_draws, 'tirage analysé', 'tirages analysés')})")
+    last_date, last_main, last_bonus = analyzer.get_last_draw()
+    last_main_str = " - ".join(f"{n:02d}" for n in last_main)
+    last_bonus_str = (" | Bonus: " + ", ".join(f"{b:02d}" for b in last_bonus)) if last_bonus else ""
+    date_label = last_date.strftime("%d/%m/%Y") if last_date is not None else "date inconnue"
+    print(f" DERNIER TIRAGE ({date_label}) : {last_main_str}{last_bonus_str}")
     print("=" * 84)
 
     # 1. Qualité, distribution et test d'uniformité du Chi-2
@@ -1251,13 +2281,29 @@ def display_dashboard(analyzer: LotteryAnalyzer, top_k: int = 5) -> None:
             f"(Record histo: {s.max_delay:2d}) | Sorties: {s.frequency}"
         )
 
-    # 3. Paires et Triplets fréquents
-    print("\n--- COMBINAISONS FRÉQUENTES ---")
+    ewma_scores = analyzer.compute_ewma_scores(half_life=30.0, bonus=False)
+    top_ewma = sorted(ewma_scores.items(), key=lambda x: (-x[1], x[0]))[:top_k]
+    print(f"\n  • Top {top_k} MOMENTUM RÉCENT (EWMA demi-vie 30 tirages) :")
+    print("      " + ", ".join(f"{num:02d} ({val * 100:.1f}%)" for num, val in top_ewma))
+
+    markov_scores = analyzer.compute_markov_transition_scores()
+    top_markov = sorted(markov_scores.items(), key=lambda x: (-x[1], x[0]))[:top_k]
+    print(f"\n  • Top {top_k} TRANSITIONS DE MARKOV (après le tirage du {date_label}) :")
+    print("      " + ", ".join(f"{num:02d} ({val * 100:.1f}%)" for num, val in top_markov))
+
+    # 3. Paires, Triplets fréquents & Affinité PMI
+    print("\n--- COMBINAISONS FRÉQUENTES & AFFINITÉ PMI ---")
     if cfg.main_count >= 2:
         pairs = analyzer.find_frequent_tuples(tuple_size=2, top_n=top_k)
         print(f"  • Top {top_k} Paires les plus fréquentes :")
         for combo, count, pct in pairs:
             print(f"      ({combo[0]:02d}, {combo[1]:02d}) -> {count:3d} apparitions ({pct:.1f}% des tirages)")
+
+        pmi_pairs = analyzer.get_top_pmi_pairs(top_n=top_k, min_cooccurrences=2)
+        if pmi_pairs:
+            print(f"\n  • Top {top_k} Paires à plus forte affinité PMI (au-delà du hasard) :")
+            for combo, pmi_val, cnt in pmi_pairs:
+                print(f"      ({combo[0]:02d}, {combo[1]:02d}) -> PMI={pmi_val:+.2f} bits ({cnt} co-occurrences)")
 
     if cfg.main_count >= 3:
         triplets = analyzer.find_frequent_tuples(tuple_size=3, top_n=top_k)
@@ -1277,6 +2323,33 @@ def display_dashboard(analyzer: LotteryAnalyzer, top_k: int = 5) -> None:
             print(f"  • Test Chi-2 bonus    : χ²={chi2_b.statistic:.2f} (ddl={chi2_b.degrees_of_freedom}, p-value={chi2_b.p_value:.4f})")
         else:
             print(f"  [Info] Aucune colonne '{cfg.bonus_label}' présente dans le fichier CSV.")
+
+
+def display_backtest_report(results: Sequence[BacktestResult]) -> None:
+    """Affiche le rapport comparatif du backtesting walk-forward."""
+    if not results:
+        return
+    ref = results[0]
+    print("\n" + "=" * 84)
+    print(
+        f" BACKTESTING WALK-FORWARD ({_pluralize(ref.draws_tested, 'tirage testé', 'tirages testés')}, "
+        f"{_pluralize(ref.grids_per_draw, 'grille')}/tirage | Réf. aléatoire théorique = {ref.theoretical_random_hits:.3f})"
+    )
+    print("=" * 84)
+    header = f"  {'Stratégie':<18} | {'Moy. Bons':>9} | {'Écart Réf.':>10} | {'≥2 Bons':>8} | {'Max':>3}"
+    if ref.bonus_hit_rate is not None:
+        header += f" | {'Bonus %':>8}"
+    print(header)
+    print("  " + "-" * (len(header) - 2))
+    for r in results:
+        delta = r.mean_main_hits - r.theoretical_random_hits
+        line = (
+            f"  {r.strategy:<18} | {r.mean_main_hits:9.3f} | {delta:+10.3f} | "
+            f"{r.hit_2plus_rate:7.1f}% | {r.max_main_hits:3d}"
+        )
+        if r.bonus_hit_rate is not None:
+            line += f" | {r.bonus_hit_rate:7.1f}%"
+        print(line)
 
 
 def _positive_int(value: str) -> int:
@@ -1322,9 +2395,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-s", "--strategy",
         type=str,
-        choices=["frequent", "delay", "balanced", "crypto", "all"],
+        choices=["frequent", "delay", "balanced", "crypto", "smart", "anti_pop", "all"],
         default="all",
-        help="Stratégie de génération : frequent, delay, balanced, crypto, all (défaut : all).",
+        help="Stratégie de génération : frequent, delay, balanced, crypto, smart, anti_pop, all (défaut : all).",
     )
     parser.add_argument(
         "-n", "--grids",
@@ -1342,12 +2415,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--seed",
         type=int,
         default=None,
-        help="Graine optionnelle pour rendre reproductibles les stratégies pondérées (1, 2, 3).",
+        help="Graine optionnelle pour rendre reproductibles les stratégies pondérées.",
     )
     parser.add_argument(
         "--allow-duplicates",
         action="store_true",
         help="Autorise les doublons parmi les grilles générées d'une même stratégie.",
+    )
+    parser.add_argument(
+        "--backtest",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="Lance un backtesting walk-forward sans fuite sur les N derniers tirages.",
+    )
+    parser.add_argument(
+        "--akroweb",
+        action="store_true",
+        help=f"Télécharge automatiquement l'historique réel du Loto depuis {AKROWEB_LOTO_URL}.",
+    )
+    parser.add_argument(
+        "--akroweb-url",
+        type=str,
+        default=AKROWEB_LOTO_URL,
+        help="URL personnalisée pour la source HTML Akroweb.",
+    )
+    parser.add_argument(
+        "--save-history",
+        type=str,
+        default=None,
+        help="Sauvegarde l'historique téléchargé (--akroweb) dans ce fichier CSV.",
     )
     parser.add_argument(
         "--generate-sample",
@@ -1454,32 +2551,58 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
             print(f"\n[ERREUR] Impossible d'écrire le fichier d'exemple : {exc}", file=sys.stderr)
             return 1
 
-    # Auto-génération si l'utilisateur n'a spécifié aucun fichier et que le fichier de démo n'existe pas
-    if using_default_file and not csv_path.exists():
-        print(f"[INFO] Aucun fichier spécifié et '{csv_path.name}' absent. Création d'un historique de démonstration...")
+    # 1. Chargement et validation (en ligne via Akroweb ou depuis un CSV local)
+    if args.akroweb:
+        if args.game != "loto":
+            logger.warning("L'option --akroweb concerne le Loto Français (FDJ) ; jeu basculé sur 'loto'.")
+            config = PRESET_GAMES["loto"]
+        print(f"[INFO] Téléchargement de l'historique réel Loto depuis {args.akroweb_url}...")
         try:
-            generated = generate_synthetic_history(csv_path, config, num_draws=350)
-            print(f"[OK] Historique de démonstration créé : {generated.resolve()} (350 tirages)")
-        except OSError as exc:
-            print(f"\n[ERREUR] Impossible de créer le fichier de démonstration : {exc}", file=sys.stderr)
+            data = fetch_akroweb_loto_history(url=args.akroweb_url, save_csv=args.save_history)
+            first_date = data["draw_date"].iloc[0].strftime("%d/%m/%Y")
+            last_date = data["draw_date"].iloc[-1].strftime("%d/%m/%Y")
+            print(f"[OK] {len(data)} tirages réels chargés (du {first_date} au {last_date}).")
+            if args.save_history:
+                print(f"[OK] Historique sauvegardé dans : {Path(args.save_history).resolve()}")
+        except Exception as exc:
+            print(f"\n[ERREUR FATALE] Impossible de récupérer l'historique Akroweb : {exc}", file=sys.stderr)
             return 1
+    else:
+        # Auto-génération si l'utilisateur n'a spécifié aucun fichier et que le fichier de démo n'existe pas
+        if using_default_file and not csv_path.exists():
+            print(f"[INFO] Aucun fichier spécifié et '{csv_path.name}' absent. Création d'un historique de démonstration...")
+            try:
+                generated = generate_synthetic_history(csv_path, config, num_draws=350)
+                print(f"[OK] Historique de démonstration créé : {generated.resolve()} (350 tirages)")
+            except OSError as exc:
+                print(f"\n[ERREUR] Impossible de créer le fichier de démonstration : {exc}", file=sys.stderr)
+                return 1
 
-    # 1. Chargement et validation
-    loader = LotteryDataLoader(config)
-    try:
-        data = loader.load_csv(
-            csv_path,
-            main_cols=_parse_csv_col_list(args.main_cols),
-            bonus_cols=_parse_csv_col_list(args.bonus_cols),
-            date_col=args.date_col,
-        )
-    except Exception as exc:
-        print(f"\n[ERREUR FATALE] Impossible de charger le fichier CSV : {exc}", file=sys.stderr)
-        return 1
+        loader = LotteryDataLoader(config)
+        try:
+            data = loader.load_csv(
+                csv_path,
+                main_cols=_parse_csv_col_list(args.main_cols),
+                bonus_cols=_parse_csv_col_list(args.bonus_cols),
+                date_col=args.date_col,
+            )
+        except Exception as exc:
+            print(f"\n[ERREUR FATALE] Impossible de charger le fichier CSV : {exc}", file=sys.stderr)
+            return 1
 
     # 2. Analyse statistique
     analyzer = LotteryAnalyzer(data, config)
     display_dashboard(analyzer, top_k=args.top)
+
+    # Backtesting walk-forward optionnel
+    if args.backtest is not None:
+        try:
+            backtester = StrategyBacktester(data, config, seed=args.seed if args.seed is not None else 42)
+            bt_strats = None if args.strategy == "all" else [args.strategy]
+            bt_results = backtester.run(window=args.backtest, grids_per_draw=1, strategies=bt_strats)
+            display_backtest_report(bt_results)
+        except ValueError as exc:
+            print(f"\n[AVERTISSEMENT] Backtesting ignoré : {exc}", file=sys.stderr)
 
     # Export optionnel des statistiques complètes
     if args.export_stats:
@@ -1522,6 +2645,16 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
             "4. STRATÉGIE ALÉATOIRE SÉCURISÉE (CSPRNG secrets)",
             lambda: generator.generate_random_crypto(count=args.grids, unique=unique),
         ))
+    if args.strategy in ("smart", "all"):
+        strategies_to_run.append((
+            "5. STRATÉGIE ÉLITE ENSEMBLE (5 Signaux + Markov + AC + 1-opt + Couverture MMR)",
+            lambda: generator.generate_smart_ensemble(count=args.grids, unique=unique),
+        ))
+    if args.strategy in ("anti_pop", "all"):
+        strategies_to_run.append((
+            "6. STRATÉGIE ANTI-PARTAGE EV (CSPRNG Équiprobable + AC + Anti-Popularité + MMR)",
+            lambda: generator.generate_anti_popularity(count=args.grids, unique=unique),
+        ))
 
     for title, gen_func in strategies_to_run:
         print(f"\n--- {title} ---")
@@ -1529,6 +2662,15 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         for g in grids:
             print(f"  {g}")
             all_generated.append(g)
+        if len(grids) >= 2:
+            distinct_main = len({n for g in grids for n in g.main_numbers})
+            max_main_slots = len(grids) * config.main_count
+            cov_msg = f"  -> Couverture du lot : {distinct_main}/{max_main_slots} boules distinctes"
+            if config.bonus_count > 0:
+                distinct_bonus = len({b for g in grids for b in g.bonus_numbers})
+                max_bonus_slots = min(len(grids) * config.bonus_count, config.bonus_pool_size)
+                cov_msg += f" | {distinct_bonus}/{max_bonus_slots} {config.bonus_label.lower()}(s) distinct(s)"
+            print(cov_msg)
 
     # 4. Export CSV optionnel des grilles
     if args.export_csv:
@@ -1544,6 +2686,9 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
                     "impairs": g.odd_count,
                     "bas": g.low_count,
                     "hauts": g.high_count,
+                    "ac_value": g.ac_value,
+                    "score_anti_partage": g.anti_popularity_score,
+                    "score_composite": g.composite_score,
                     "contraintes_relachees": g.constraints_relaxed,
                 }
                 for i, num in enumerate(g.main_numbers, start=1):

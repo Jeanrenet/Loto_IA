@@ -17,18 +17,19 @@ Projet d'analyse statistique avancée d'historiques de tirages (Loto, EuroMillio
    - **Synthèse de distribution :** somme moyenne/écart-type observés vs théoriques, profils dominants pairs/impairs et bas/hauts.
    - **Numéros chauds / froids :** fréquences absolues, taux de sortie, fréquence attendue et écart relatif.
    - **Écart / Retard actuel :** nombre exact de tirages écoulés depuis la dernière sortie et record historique d'absence.
-   - **Paires et Triplets fréquents :** détection combinatoire des associations les plus fréquentes.
+   - **Paires, Triplets & Affinité PMI :** détection combinatoire des associations fréquentes et matrice vectorisée d'Information Mutuelle Ponctuelle (PMI).
+   - **Lissage Bayésien (Dirichlet), Momentum EWMA & Markov d'ordre 1 :** probabilités postérieures lissées, fréquence pondérée exponentiellement récente, survie géométrique du retard et transitions de Markov conditionnées sur le dernier tirage réel.
+   - **Historique Loto réel en direct (`--akroweb`) :** récupération automatique des tirages officiels FDJ depuis `http://loto.akroweb.fr/loto-historique-tirages/` (avec sauvegarde CSV optionnelle via `--save-history`).
    - **Statistiques dédiées aux numéros bonus / étoiles** (avec gestion gracieuse si absents du CSV).
+   - **Backtesting Walk-Forward (`--backtest N`) :** évaluation historique stricte sans fuite de données comparée à la référence théorique aléatoire.
 
-3. **4 Stratégies de Génération de Grilles (avec déduplication et graine reproductible) :**
+3. **6 Stratégies de Génération de Grilles (avec déduplication, couverture MMR et graine reproductible) :**
    - **Stratégie 1 — Fréquentielle :** tirage pondéré sans remise proportionnel à la fréquence historique ($p_i \propto \text{freq}_i^{1.5}$).
    - **Stratégie 2 — Retard / Écart :** tirage pondéré favorisant les numéros en plus longue absence ($p_i \propto (\text{retard}_i + 1)^{1.5}$).
-   - **Stratégie 3 — Équilibrée (Monte-Carlo par rejet) :** score hybride (fréquence normalisée + retard normalisé) filtré sur :
-     - la bande de somme centrale $\mu \pm 1.5\sigma$ (pour Loto 5/49 : $[79, 170]$, concentrant ~86 % des tirages) ;
-     - la parité équilibrée (2 pairs / 3 impairs ou 3 pairs / 2 impairs pour 5 boules) ;
-     - la répartition équilibrée bas / hauts ;
-     - l'élimination des triplets consécutifs (ex. `12-13-14`).
+   - **Stratégie 3 — Équilibrée (Monte-Carlo par rejet) :** score hybride (fréquence normalisée + retard normalisé) filtré sur la bande de somme centrale $\mu \pm 1.5\sigma$, la parité, bas/hauts et l'absence de triplets consécutifs.
    - **Stratégie 4 — Aléatoire Cryptographique (CSPRNG) :** tirage équiprobable non biaisé via `secrets.SystemRandom()`.
+   - **Stratégie 5 — Élite Ensemble (`smart`) :** combine 5 signaux (Bayésien + EWMA + Survie Retard + Centralité PMI + Transitions de Markov), filtres structurels avancés (dizaines, terminaisons, span, complexité arithmétique `AC >= 4`, exclusion des tirages historiques), cohésion PMI interne, score Anti-Partage, sélection diversifiée **MMR (Max-Min Hamming)**, raffinage par recherche locale **1-opt** et numéros Chance distincts entre grilles.
+   - **Stratégie 6 — Anti-Partage EV (`anti_pop`) :** tirage équiprobable CSPRNG filtré par score **Anti-Popularité** (évite dates 1–31, suites arithmétiques, faible AC, motifs humains, tirages déjà sortis) + couverture MMR et bonus distincts, maximisant l'espérance de gain net en réduisant le partage du jackpot.
 
 4. **Avertissement Scientifique & Jeu Responsable :**
    - Rappel explicite de l'indépendance stochastique des tirages et du **Sophisme du Joueur** (*Gambler's Fallacy*).
@@ -37,16 +38,19 @@ Projet d'analyse statistique avancée d'historiques de tirages (Loto, EuroMillio
 
 ## Utilisation en Ligne de Commande (CLI)
 
-### 1. Démarrage rapide (données de démonstration)
-Sans argument `-f`, le script utilise (ou génère automatiquement) `sample_<jeu>_history.csv` :
+### 1. Démarrage rapide (données de démonstration ou tirages réels Akroweb)
 ```bash
+# Données de démonstration locales
 python lottery_analyzer.py
+
+# Tirages réels FDJ en direct depuis Akroweb + stratégie Élite Ensemble
+python lottery_analyzer.py --akroweb --save-history loto_akroweb_history.csv -s smart -n 3
 ```
 
 ### 2. Analyser un fichier réel FDJ (Loto ou EuroMillions)
 ```bash
-# Loto Français
-python lottery_analyzer.py -f mon_historique_loto.csv -g loto --seed 42
+# Loto Français avec backtesting sur les 40 derniers tirages
+python lottery_analyzer.py -f mon_historique_loto.csv -g loto -s smart --backtest 40 --seed 42
 
 # EuroMillions avec export des grilles et des statistiques
 python lottery_analyzer.py -f mon_historique_euromillions.csv -g euromillions -n 5 \
@@ -64,11 +68,14 @@ python lottery_analyzer.py -f mon_jeu.csv -g custom \
 | Option | Description |
 | --- | --- |
 | `-f, --file` | Chemin vers le fichier CSV d'historique (défaut : `sample_<game>_history.csv`). |
+| `--akroweb` | Télécharge automatiquement l'historique réel Loto depuis `loto.akroweb.fr`. |
+| `--save-history` | Sauvegarde l'historique téléchargé via `--akroweb` dans un fichier CSV. |
 | `-g, --game` | `loto` (défaut), `euromillions`, `mini_loto` ou `custom`. |
-| `-s, --strategy` | `frequent`, `delay`, `balanced`, `crypto` ou `all` (défaut). |
+| `-s, --strategy` | `frequent`, `delay`, `balanced`, `crypto`, `smart`, `anti_pop` ou `all` (défaut). |
 | `-n, --grids` | Nombre de grilles par stratégie (entier $\ge 1$, défaut : `3`). |
 | `--top` | Taille des classements statistiques affichés (défaut : `5`). |
-| `--seed` | Graine de reproductibilité pour les stratégies pondérées (1, 2, 3). |
+| `--seed` | Graine de reproductibilité pour les stratégies pondérées. |
+| `--backtest N` | Lance un backtesting walk-forward sans fuite sur les `N` derniers tirages. |
 | `--allow-duplicates` | Autorise les doublons au sein d'un lot de grilles générées. |
 | `--generate-sample` | Génère un fichier CSV synthétique réaliste puis quitte (`--sample-draws N`). |
 | `--export-csv` | Exporte les grilles générées au format CSV (`;`, UTF-8 BOM). |
